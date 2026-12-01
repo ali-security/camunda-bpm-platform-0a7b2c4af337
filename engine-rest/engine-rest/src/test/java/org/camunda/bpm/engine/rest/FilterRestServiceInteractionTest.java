@@ -50,6 +50,7 @@ import static org.camunda.bpm.engine.rest.helper.MockProvider.mockVariableInstan
 import static org.camunda.bpm.engine.rest.helper.TaskQueryMatcher.hasName;
 import static org.camunda.bpm.engine.variable.Variables.stringValue;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.hamcrest.CoreMatchers.hasItems;
 import static org.hamcrest.CoreMatchers.nullValue;
 import static org.hamcrest.Matchers.emptyOrNullString;
@@ -80,6 +81,7 @@ import javax.ws.rs.HttpMethod;
 import javax.ws.rs.core.Response.Status;
 
 import org.camunda.bpm.engine.AuthorizationService;
+import org.camunda.bpm.engine.BadUserRequestException;
 import org.camunda.bpm.engine.FilterService;
 import org.camunda.bpm.engine.IdentityService;
 import org.camunda.bpm.engine.ProcessEngineConfiguration;
@@ -92,6 +94,8 @@ import org.camunda.bpm.engine.impl.AuthorizationServiceImpl;
 import org.camunda.bpm.engine.impl.IdentityServiceImpl;
 import org.camunda.bpm.engine.impl.TaskQueryImpl;
 import org.camunda.bpm.engine.impl.VariableInstanceQueryImpl;
+import org.camunda.bpm.engine.impl.cfg.ProcessEngineConfigurationImpl;
+import org.camunda.bpm.engine.impl.context.Context;
 import org.camunda.bpm.engine.impl.identity.Authentication;
 import org.camunda.bpm.engine.impl.persistence.entity.FilterEntity;
 import org.camunda.bpm.engine.impl.persistence.entity.TaskEntity;
@@ -134,6 +138,8 @@ public class FilterRestServiceInteractionTest extends AbstractRestServiceTest {
   public static final TaskQuery extendingOrQuery = new TaskQueryImpl().or().taskDescription(MockProvider.EXAMPLE_TASK_DESCRIPTION).endOr().or().taskName(MockProvider.EXAMPLE_TASK_NAME).endOr();
   public static final TaskQueryDto extendingOrQueryDto = TaskQueryDto.fromQuery(extendingOrQuery);
   public static final String invalidExtendingQuery = "abc";
+  public static final String STATE_MANIPULATING_EXPRESSION =
+      "${''.getClass().forName('java.lang.Runtime').getMethod('getRuntime').invoke(null).exec('touch /tmp/camunda')}";
 
   public static final String PROCESS_INSTANCE_A_ID = "processInstanceA";
   public static final String CASE_INSTANCE_A_ID = "caseInstanceA";
@@ -1141,6 +1147,48 @@ public class FilterRestServiceInteractionTest extends AbstractRestServiceTest {
       .post(EXECUTE_LIST_FILTER_URL);
 
     verify(filterServiceMock).listPage(eq(EXAMPLE_FILTER_ID), argThat(hasName(MockProvider.EXAMPLE_TASK_NAME)), eq(1), eq(2));
+  }
+
+  @Test
+  public void testExecuteListWithExpressionInExtendingOrQueryIsValidatedAsAdhocQuery() {
+    // given an extending query with an expression nested in an Or query
+    Map<String, Object> orQueryJson = new HashMap<>();
+    orQueryJson.put("assigneeExpression", STATE_MANIPULATING_EXPRESSION);
+    orQueryJson.put("name", MockProvider.EXAMPLE_TASK_NAME);
+    Map<String, Object> extendingQueryJson = new HashMap<>();
+    extendingQueryJson.put("orQueries", Collections.singletonList(orQueryJson));
+
+    given()
+      .header(ACCEPT_JSON_HEADER)
+      .pathParam("id", EXAMPLE_FILTER_ID)
+      .contentType(POST_JSON_CONTENT_TYPE)
+      .body(extendingQueryJson)
+    .then().expect()
+      .statusCode(Status.OK.getStatusCode())
+    .when()
+      .post(EXECUTE_LIST_FILTER_URL);
+
+    ArgumentCaptor<TaskQueryImpl> argument = ArgumentCaptor.forClass(TaskQueryImpl.class);
+    verify(filterServiceMock).list(eq(EXAMPLE_FILTER_ID), argument.capture());
+
+    // when the filter query is extended by it
+    TaskQueryImpl extendedQuery = (TaskQueryImpl) new TaskQueryImpl().extend(argument.getValue());
+
+    // then the Or query of the extended query is subject to the restriction on expressions in adhoc queries
+    assertThat(extendedQuery.getQueries()).hasSize(2);
+    TaskQueryImpl orQuery = extendedQuery.getQueries().get(1);
+    assertThat(orQuery.getExpressions()).containsEntry("taskAssignee", STATE_MANIPULATING_EXPRESSION);
+
+    ProcessEngineConfigurationImpl configuration = mock(ProcessEngineConfigurationImpl.class);
+    when(configuration.isEnableExpressionsInAdhocQueries()).thenReturn(false);
+    Context.setProcessEngineConfiguration(configuration);
+    try {
+      assertThatThrownBy(orQuery::validate)
+        .isInstanceOf(BadUserRequestException.class)
+        .hasMessageContaining("Expressions are forbidden in adhoc queries");
+    } finally {
+      Context.removeProcessEngineConfiguration();
+    }
   }
 
   @Test

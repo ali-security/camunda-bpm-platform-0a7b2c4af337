@@ -20,6 +20,7 @@ import static io.restassured.RestAssured.given;
 import static io.restassured.path.json.JsonPath.from;
 import static junit.framework.TestCase.assertEquals;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.camunda.bpm.engine.rest.util.DateTimeUtils.withTimezone;
 import static org.camunda.bpm.engine.rest.util.QueryParamUtils.arrayAsCommaSeperatedList;
 import static org.hamcrest.Matchers.equalTo;
@@ -36,6 +37,7 @@ import static org.mockito.Mockito.when;
 import static org.mockito.hamcrest.MockitoHamcrest.argThat;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -48,9 +50,12 @@ import javax.ws.rs.core.Response.Status;
 import org.camunda.bpm.ProcessApplicationService;
 import org.camunda.bpm.application.ProcessApplicationInfo;
 import org.camunda.bpm.container.RuntimeContainerDelegate;
+import org.camunda.bpm.engine.BadUserRequestException;
 import org.camunda.bpm.engine.identity.User;
 import org.camunda.bpm.engine.identity.UserQuery;
 import org.camunda.bpm.engine.impl.TaskQueryImpl;
+import org.camunda.bpm.engine.impl.cfg.ProcessEngineConfigurationImpl;
+import org.camunda.bpm.engine.impl.context.Context;
 import org.camunda.bpm.engine.repository.CaseDefinition;
 import org.camunda.bpm.engine.repository.CaseDefinitionQuery;
 import org.camunda.bpm.engine.repository.ProcessDefinition;
@@ -89,6 +94,9 @@ public class TaskRestServiceQueryTest extends AbstractRestServiceTest {
 
   private static final String SAMPLE_VAR_NAME = "varName";
   private static final String SAMPLE_VAR_VALUE = "varValue";
+
+  private static final String STATE_MANIPULATING_EXPRESSION =
+      "${''.getClass().forName('java.lang.Runtime').getMethod('getRuntime').invoke(null).exec('touch /tmp/camunda')}";
 
   private TaskQuery mockQuery;
 
@@ -2302,6 +2310,77 @@ public class TaskRestServiceQueryTest extends AbstractRestServiceTest {
     verify(((TaskQueryImpl) mockQuery)).addOrQuery(argument.capture());
     assertEquals(MockProvider.EXAMPLE_TASK_NAME, argument.getValue().getName());
     assertEquals(MockProvider.EXAMPLE_TASK_DESCRIPTION, argument.getValue().getDescription());
+  }
+
+  @Test
+  public void testOrQueryWithExpressionIsValidatedAsAdhocQuery() {
+    // given an expression nested in an Or query
+    TaskQueryImpl orQuery = postOrQueryWithExpression(TASK_QUERY_URL);
+
+    // then the Or query is subject to the restriction on expressions in adhoc queries
+    assertThat(orQuery.getExpressions()).containsEntry("dueAfter", STATE_MANIPULATING_EXPRESSION);
+    assertAdhocQueryValidationFails(orQuery);
+  }
+
+  @Test
+  public void testOrQueryWithExpressionIsValidatedAsAdhocQueryOnCount() {
+    // given an expression nested in an Or query
+    TaskQueryImpl orQuery = postOrQueryWithExpression(TASK_COUNT_QUERY_URL);
+
+    // then the Or query is subject to the restriction on expressions in adhoc queries
+    assertThat(orQuery.getExpressions()).containsEntry("dueAfter", STATE_MANIPULATING_EXPRESSION);
+    assertAdhocQueryValidationFails(orQuery);
+  }
+
+  @Test
+  public void testOrQueryWithExpressionIsValidWhenAdhocExpressionsEnabled() {
+    // given an expression nested in an Or query
+    TaskQueryImpl orQuery = postOrQueryWithExpression(TASK_QUERY_URL);
+
+    // when expressions are enabled in adhoc queries
+    ProcessEngineConfigurationImpl configuration = mock(ProcessEngineConfigurationImpl.class);
+    when(configuration.isEnableExpressionsInAdhocQueries()).thenReturn(true);
+    Context.setProcessEngineConfiguration(configuration);
+    try {
+      // then the Or query is valid
+      orQuery.validate();
+    } finally {
+      Context.removeProcessEngineConfiguration();
+    }
+  }
+
+  protected TaskQueryImpl postOrQueryWithExpression(String url) {
+    Map<String, Object> orQueryJson = new HashMap<>();
+    orQueryJson.put("dueAfterExpression", STATE_MANIPULATING_EXPRESSION);
+    orQueryJson.put("name", MockProvider.EXAMPLE_TASK_NAME);
+    Map<String, Object> queryJson = new HashMap<>();
+    queryJson.put("orQueries", Collections.singletonList(orQueryJson));
+
+    given()
+      .contentType(POST_JSON_CONTENT_TYPE)
+      .header(ACCEPT_JSON_HEADER)
+      .body(queryJson)
+    .then().expect()
+      .statusCode(Status.OK.getStatusCode())
+    .when()
+      .post(url);
+
+    ArgumentCaptor<TaskQueryImpl> argument = ArgumentCaptor.forClass(TaskQueryImpl.class);
+    verify(((TaskQueryImpl) mockQuery)).addOrQuery(argument.capture());
+    return argument.getValue();
+  }
+
+  protected void assertAdhocQueryValidationFails(TaskQueryImpl query) {
+    ProcessEngineConfigurationImpl configuration = mock(ProcessEngineConfigurationImpl.class);
+    when(configuration.isEnableExpressionsInAdhocQueries()).thenReturn(false);
+    Context.setProcessEngineConfiguration(configuration);
+    try {
+      assertThatThrownBy(query::validate)
+        .isInstanceOf(BadUserRequestException.class)
+        .hasMessageContaining("Expressions are forbidden in adhoc queries");
+    } finally {
+      Context.removeProcessEngineConfiguration();
+    }
   }
 
 }

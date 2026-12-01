@@ -28,8 +28,10 @@ import javax.ws.rs.core.MultivaluedMap;
 import javax.ws.rs.core.Response.Status;
 
 import org.camunda.bpm.engine.ProcessEngine;
+import org.camunda.bpm.engine.impl.AbstractQuery;
 import org.camunda.bpm.engine.impl.QueryEntityRelationCondition;
 import org.camunda.bpm.engine.impl.QueryOrderingProperty;
+import org.camunda.bpm.engine.impl.QueryValidators.AdhocQueryValidator;
 import org.camunda.bpm.engine.impl.TaskQueryImpl;
 import org.camunda.bpm.engine.impl.TaskQueryProperty;
 import org.camunda.bpm.engine.impl.TaskQueryVariableValue;
@@ -1134,6 +1136,10 @@ public class TaskQueryDto extends AbstractQueryDto<TaskQuery> {
     if (orQueries != null) {
       for (TaskQueryDto orQueryDto: orQueries) {
         TaskQueryImpl orQuery = new TaskQueryImpl();
+        // Or queries are created without a command executor and therefore carry no validators;
+        // as they are adhoc user input like the query they belong to, expressions nested in them
+        // must be subject to the same restriction (enableExpressionsInAdhocQueries)
+        orQuery.addValidator(AdhocQueryValidator.<AbstractQuery<?, ?>>get());
         orQuery.setOrQueryActive();
         orQueryDto.applyFilters(orQuery);
         ((TaskQueryImpl) query).addOrQuery(orQuery);
